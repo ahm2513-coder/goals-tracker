@@ -102,6 +102,16 @@ input{font:inherit;background:var(--field);color:var(--fg);border:1px solid var(
   <div class="list" id="list"></div>
 
   <section class="panel">
+    <h2>المزامنة بين الأجهزة</h2>
+    <div class="sub">الصق رابط الاتصال بقاعدة Neon لتُحفظ الأهداف في السحابة وتظهر على كل أجهزتك.</div>
+    <div class="row">
+      <input type="password" id="dbUrl" placeholder="postgresql://..." autocomplete="off" aria-label="رابط الاتصال بقاعدة البيانات">
+      <button class="btn pri" id="dbSave" type="button">حفظ ومزامنة</button>
+    </div>
+    <div class="msg" id="dbMsg" role="status"></div>
+  </section>
+
+  <section class="panel">
     <h2>تقرير الفطيرة وتليجرام</h2>
     <div class="sub">يُنشأ التقرير كصورة للفترة المختارة، وفيه الفطيرة وقائمة الأهداف بنسبها.</div>
     <div class="row">
@@ -188,14 +198,14 @@ function render(){
     var right=document.createElement('div');
     var p=document.createElement('span');p.className='p';p.textContent=fmtPct(g.pct);
     var d=document.createElement('button');d.className='del';d.type='button';d.textContent='حذف';d.setAttribute('aria-label','حذف الهدف '+g.title);
-    d.onclick=function(){state.items=state.items.filter(function(x){return x.id!==g.id});save();render()};
+    d.onclick=function(){state.items=state.items.filter(function(x){return x.id!==g.id});save();if(!g.demo)queue({t:'del',id:g.id});render()};
     right.appendChild(p);right.appendChild(d);
     var chips=document.createElement('div');chips.className='chips';
     LEVELS.forEach(function(l){
       var b=document.createElement('button');b.type='button';b.className='chip';
       b.style.setProperty('--c','var('+CVAR[l]+')');b.style.setProperty('--tc',TEXT_ON[l]);
       b.textContent=fmtPct(l);b.setAttribute('aria-pressed',String(g.pct===l));
-      b.onclick=function(){g.pct=l;save();render()};
+      b.onclick=function(){g.pct=l;save();if(!g.demo)queue({t:'up',g:{id:g.id,title:g.title,period:g.period,key:g.key,pct:g.pct}});render()};
       chips.appendChild(b);
     });
     el.appendChild(t);el.appendChild(right);el.appendChild(chips);
@@ -289,6 +299,57 @@ async function saveImage(){
 }
 
 function save(){try{localStorage.setItem(LS,JSON.stringify(state.items))}catch(e){}}
+
+var DBK='goals-tracker-db', PENDK='goals-tracker-pend', pend=[], flushing=false;
+try{pend=JSON.parse(localStorage.getItem(PENDK)||'[]')}catch(e){}
+function savePend(){try{localStorage.setItem(PENDK,JSON.stringify(pend))}catch(e){}}
+function dbUrl(){try{return localStorage.getItem(DBK)||''}catch(e){return ''}}
+function dbStatus(t,err){var m=$('dbMsg');m.textContent=t;m.className='msg'+(err?' err':'')}
+async function sql(query,params){
+  var cs=dbUrl(); if(!cs)throw new Error('no-db');
+  var host=new URL(cs.replace(/^postgres(ql)?:/,'https:')).host;
+  var r=await fetch('https://'+host+'/sql',{method:'POST',headers:{'Content-Type':'application/json','Neon-Connection-String':cs},body:JSON.stringify({query:query,params:params||[]})});
+  var j=await r.json().catch(function(){return {}});
+  if(!r.ok)throw new Error(j.message||('HTTP '+r.status));
+  return j.rows||[];
+}
+var UPSERT='INSERT INTO goals (id,title,period,"key",pct,updated_at) VALUES ($1,$2,$3,$4,$5,now()) ON CONFLICT (id) DO UPDATE SET title=EXCLUDED.title,period=EXCLUDED.period,"key"=EXCLUDED."key",pct=EXCLUDED.pct,updated_at=now()';
+function queue(op){if(!dbUrl())return;pend.push(op);savePend();flush()}
+async function flush(){
+  if(!dbUrl()||flushing)return; flushing=true;
+  try{
+    while(pend.length){
+      var o=pend[0];
+      if(o.t==='up')await sql(UPSERT,[o.g.id,o.g.title,o.g.period,o.g.key,o.g.pct]);
+      else await sql('DELETE FROM goals WHERE id=$1',[o.id]);
+      pend.shift();savePend();
+    }
+    dbStatus('متزامن مع Neon.');
+  }catch(e){dbStatus('تعذرت المزامنة ('+(e&&e.message?e.message:'شبكة')+'). ستُعاد المحاولة.',true)}
+  flushing=false;
+}
+async function pull(){
+  if(!dbUrl())return;
+  try{
+    await flush(); if(pend.length)return;
+    var rows=await sql('SELECT id,title,period,"key",pct FROM goals ORDER BY updated_at');
+    var mine=state.items.filter(function(g){return !g.demo});
+    if(!rows.length){
+      mine.forEach(function(g){pend.push({t:'up',g:{id:g.id,title:g.title,period:g.period,key:g.key,pct:g.pct}})});
+      savePend();state.items=mine;save();await flush();
+    }else{
+      state.items=rows.map(function(r){return {id:r.id,title:r.title,period:r.period,key:r.key,pct:Number(r.pct)}});
+      save();dbStatus('متزامن مع Neon.');
+    }
+    render();
+  }catch(e){dbStatus('تعذر الاتصال بقاعدة البيانات ('+(e&&e.message?e.message:'شبكة')+').',true)}
+}
+window.__makeSheet=async function(period,ref,items){
+  state.items=items;state.ref=ref;
+  var s=await buildSheet(period);
+  var b64=await new Promise(function(res){var fr=new FileReader();fr.onload=function(){res(String(fr.result).split(',')[1])};fr.readAsDataURL(s.blob)});
+  return {b64:b64,caption:s.caption};
+};
 function demoItems(){
   var t=todayStr(),mk=function(p,title,pct){return {id:'d'+Math.random().toString(36).slice(2,8),title:title,period:p,key:keyOf(p,t),pct:pct,demo:true}};
   return [mk('day','مراجعة المخزون الصباحية',100),mk('day','قراءة 20 صفحة',50),mk('day','المشي 30 دقيقة',23),
@@ -304,8 +365,9 @@ $('tabs').addEventListener('click',function(e){var b=e.target.closest('.tab');if
 $('refDate').addEventListener('change',function(e){if(e.target.value){state.ref=e.target.value;render()}});
 $('addForm').addEventListener('submit',function(e){
   e.preventDefault();var v=$('goalTitle').value.trim();if(!v)return;
-  state.items.push({id:'g'+Date.now().toString(36)+Math.random().toString(36).slice(2,5),title:v,period:state.period,key:keyOf(state.period,state.ref),pct:0});
-  $('goalTitle').value='';save();render();
+  var ng={id:'g'+Date.now().toString(36)+Math.random().toString(36).slice(2,5),title:v,period:state.period,key:keyOf(state.period,state.ref),pct:0};
+  state.items.push(ng);
+  $('goalTitle').value='';save();queue({t:'up',g:ng});render();
 });
 $('clearDemo').onclick=function(){state.items=state.items.filter(function(g){return !g.demo});save();render()};
 $('sendOne').onclick=function(){sendSheets([state.period])};
@@ -313,9 +375,18 @@ $('sendAll').onclick=function(){sendSheets(['day','week','month'])};
 $('saveImg').onclick=saveImage;
 try{var tg=JSON.parse(localStorage.getItem(LSTG)||'null');if(tg){$('tgToken').value=tg.tok||'';$('tgChat').value=tg.chat||''}}catch(e){}
 
+$('dbSave').onclick=function(){
+  var v=$('dbUrl').value.trim();
+  try{localStorage.setItem(DBK,v)}catch(e){}
+  if(!v){dbStatus('تم إيقاف المزامنة على هذا الجهاز.');return}
+  dbStatus('جارٍ المزامنة...');pull();
+};
+try{$('dbUrl').value=dbUrl()}catch(e){}
+document.addEventListener('visibilitychange',function(){if(document.visibilityState==='visible')pull()});
 var local=loadLocal();
 state.items=local||demoItems();
 render();
+pull();
 if(document.fonts&&document.fonts.ready){document.fonts.ready.then(render)}
 })();
 if('serviceWorker' in navigator){window.addEventListener('load',function(){navigator.serviceWorker.register('sw.js').catch(function(){})})}

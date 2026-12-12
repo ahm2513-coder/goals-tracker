@@ -1,0 +1,28 @@
+name: Send Telegram reports
+on:
+  schedule:
+    - cron: '0 18 * * *'   # 21:00 Riyadh. Daily always, weekly on Friday, monthly on the last day.
+  workflow_dispatch:
+    inputs:
+      periods:
+        description: 'Force periods, e.g. day,week,month (empty = by schedule rules)'
+        required: false
+        default: ''
+permissions:
+  contents: read
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm install --no-save playwright@1.49.1
+      - run: npx playwright install --with-deps chromium
+      - run: node scripts/send-reports.mjs
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT: ${{ secrets.TG_CHAT }}
+          FORCE_PERIODS: ${{ github.event.inputs.periods }}
